@@ -1,0 +1,33 @@
+# Dependencies
+node_modules/
+
+# Next.js build output
+.next/
+out/
+next-env.d.ts
+
+# Environment — NFR-3.4: secrets never committed
+.env
+.env.local
+.env.*.local
+
+# SQLite database files — contain personal journal content
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+prisma/*.db*
+data/
+
+# Attachment binaries — personal content, never committed
+attachments/
+
+# Generated Prisma client
+src/generated/
+
+# Test and build artifacts
+coverage/
+*.tsbuildinfo
+
+# OS
+.DS_Store

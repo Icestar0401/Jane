@@ -1,0 +1,201 @@
+// Daily Planner — complete schema, all nine entities.
+//
+// Per Units Generation Q2:B the entire schema is created in Unit 1 rather than
+// through three incremental migrations. Entities marked "inert in Unit 1" have
+// tables from the start but no behaviour until their unit arrives.
+//
+// Provider is sqlite for the local build. At the AWS move this becomes
+// postgresql and the queries are unchanged (NFR-2.2, NFR-2.5).
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+// Prisma 7 no longer accepts `url` here. The connection URL for migration and
+// introspection commands lives in prisma.config.ts; the runtime client gets a
+// driver adapter instead. See src/shared/db/client.ts.
+datasource db {
+  provider = "sqlite"
+}
+
+// ---------------------------------------------------------------------------
+// Unit 1 — behaviour owned here
+// ---------------------------------------------------------------------------
+
+/// The single account. No registration flow exists (FR-7.2, AR-6).
+model Account {
+  id           String    @id @default(cuid())
+  username     String    @unique
+  passwordHash String // Argon2id (AR-2, Q9:A)
+  createdAt    DateTime  @default(now())
+  sessions     Session[]
+}
+
+/// Active login sessions. Expiry is a sliding inactivity window (AR-4).
+model Session {
+  id           String   @id @default(cuid())
+  token        String   @unique
+  accountId    String
+  createdAt    DateTime @default(now())
+  lastActiveAt DateTime @default(now())
+  expiresAt    DateTime
+
+  account Account @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([expiresAt])
+}
+
+/// A task for a specific day.
+///
+/// Dual-date model (Q1:C): `plannedDate` is the day the task is FOR and is
+/// never rewritten by completion. `completedAt` is null when incomplete and
+/// otherwise records when it was actually finished. The gap between the two is
+/// meaningful data (TR-4).
+///
+/// `completedAt` doubles as the completion flag deliberately — a separate
+/// boolean would permit the contradictory state "complete with no time".
+model Task {
+  id          String    @id @default(cuid())
+  title       String
+  notes       String?
+  plannedDate DateTime // date-only by convention (XR-3)
+  completedAt DateTime? // null => incomplete
+  position    Int // contiguous 0..n-1 within plannedDate
+  goalId      String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  goal Goal? @relation(fields: [goalId], references: [id], onDelete: SetNull)
+
+  @@unique([plannedDate, position])
+  @@index([completedAt, plannedDate]) // carry-over query (TR-5)
+  @@index([goalId]) // progress derivation (GR-7)
+}
+
+/// A goal at week, month, or year scope.
+///
+/// There is deliberately NO progress column. Progress is derived from linked
+/// task completion on every read (FR-2.5, GR-9).
+///
+/// `completedAt` is independent of derived progress: a goal with no linked
+/// tasks can still be completed manually (GR-10).
+model Goal {
+  id           String    @id @default(cuid())
+  title        String
+  description  String?
+  scope        String // "week" | "month" | "year" (GoalScope)
+  periodStart  DateTime // normalised to the scope on save (GR-2)
+  parentGoalId String?
+  completedAt  DateTime? // null => open
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  parent   Goal?  @relation("GoalHierarchy", fields: [parentGoalId], references: [id], onDelete: Restrict)
+  children Goal[] @relation("GoalHierarchy")
+  tasks    Task[]
+
+  @@index([scope, periodStart])
+  @@index([parentGoalId]) // child lookup for the deletion block (GR-5)
+}
+
+// ---------------------------------------------------------------------------
+// Unit 2 — table created here, inert until Unit 2
+// PeriodSnapshotReader reads Entry and moodRating from Unit 1 onward (Q2:B).
+// ---------------------------------------------------------------------------
+
+/// A journal entry. Multiple per day permitted (FR-4.1).
+///
+/// `moodRating` is nullable so that "no mood" stays distinct from the middling
+/// value 3 (FR-4.4). Null moods are excluded from aggregation rather than
+/// dragging it toward the centre.
+///
+/// `bodyMarkdown` is stored exactly as written. Sanitisation happens at render
+/// time, putting the safety boundary at the point of danger (FR-4.7).
+model Entry {
+  id           String   @id @default(cuid())
+  entryDate    DateTime // date-only by convention
+  writtenAt    DateTime @default(now()) // stable across later edits
+  bodyMarkdown String
+  moodRating   Int? // 1..5, labelled scale (Q8:B). null => no mood
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  attachments Attachment[]
+  tags        EntryTag[]
+
+  @@index([entryDate])
+  @@index([moodRating])
+}
+
+/// A reusable tag. Names are lower-cased on save so reuse works (FR-4.3).
+model Tag {
+  id        String     @id @default(cuid())
+  name      String     @unique
+  createdAt DateTime   @default(now())
+  entries   EntryTag[]
+}
+
+/// Entry-to-tag association. Composite key makes duplicate tagging
+/// unrepresentable.
+model EntryTag {
+  entryId String
+  tagId   String
+
+  entry Entry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  tag   Tag   @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([entryId, tagId])
+  @@index([tagId])
+}
+
+/// Attachment metadata. Binaries live behind AttachmentStorePort (NFR-2.3).
+///
+/// `contentType` is recorded but NOT validated against a whitelist — any file
+/// type up to 25MB is accepted. This is accepted risk R-1, a recorded policy
+/// decision, contained by serving attachments download-only (FR-5.6).
+///
+/// `storageRef` is opaque: no path, bucket, or key structure. That is what
+/// makes the local-to-S3 swap invisible above the port.
+model Attachment {
+  id          String   @id @default(cuid())
+  entryId     String
+  filename    String
+  contentType String
+  sizeBytes   Int // max 26214400 (25MB), enforced in the domain (FR-5.2)
+  storageRef  String   @unique
+  createdAt   DateTime @default(now())
+
+  entry Entry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+
+  @@index([entryId])
+}
+
+// ---------------------------------------------------------------------------
+// Unit 3 — table created here, inert until Unit 3
+// ---------------------------------------------------------------------------
+
+/// A generated reflection for one period at one horizon.
+///
+/// All three body sections are NON-NULLABLE. This is how S12's three-section
+/// requirement becomes structural: a reflection missing a section cannot be
+/// stored, so a malformed generation fails rather than persisting damaged.
+///
+/// Deliberately has no foreign keys. A reflection describes a PERIOD, not a set
+/// of records. Linking it to the specific tasks that informed it would imply
+/// that deleting a task should invalidate the reflection, which is wrong.
+model Reflection {
+  id                   String    @id @default(cuid())
+  horizon              String // "day" | "week" | "month" | "year"
+  periodStart          DateTime
+  periodEnd            DateTime
+  summary              String // required (S12)
+  patterns             String // required (S12)
+  suggestedAdjustments String // required (S12)
+  modelId              String // provenance (FR-6.7)
+  generatedAt          DateTime  @default(now())
+  isUserEdited         Boolean   @default(false) // regeneration guard (S13)
+  lastEditedAt         DateTime?
+
+  @@unique([horizon, periodStart])
+}
